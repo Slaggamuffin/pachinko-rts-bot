@@ -1,0 +1,34 @@
+# Secrets — NEVER commit (PACHINKO_BOT_TOKEN lives here)
+.env
+*.env
+
+# Virtualenv (machine-specific, ~170MB)
+venv/
+.venv/
+
+# Caches
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Runtime logs & collected data (regenerated per run)
+logs/
+runs/
+nohup.out
+*.log
+
+# Generated visualisation images
+*.png
+
+# OS cruft
+.DS_Store
+
+# Claude Code local settings (can contain tokens)
+.claude/
+
+# Demo/DAgger datasets (476MB+, regenerable via rl.imitate / rl.dagger)
+data/
+
+# Runtime error logs (live-run cruft, may expose match-ws URLs)
+*.err
+*.log.err
