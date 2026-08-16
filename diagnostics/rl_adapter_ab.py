@@ -24,6 +24,7 @@ diagnostics/rl_ffa_eval.py (PACHINKO_STARS_MODE) + diagnostics/paired_report.py.
 
     venv\\Scripts\\python diagnostics\\rl_adapter_ab.py N START_SEED [fixed|baseline]
 """
+import os
 import sys
 import pathlib
 
@@ -67,8 +68,13 @@ def main():
         print("### ADAPTER PATCHED (cols4/5 + node padding) ###", flush=True)
     else:
         print("### BASELINE adapter (as deployed) ###", flush=True)
+    # The recorded +19.7 rank-reward A/B was measured on runs/bc/bc_big4_081_e4.pt;
+    # runs/ is gitignored, so the default here is the shipped checkpoint. Either
+    # works — the A/B only needs BOTH arms on the SAME weights. Override with
+    # PACHINKO_RL_CKPT to reproduce the original numbers.
+    ckpt = os.environ.get("PACHINKO_RL_CKPT", "checkpoints/champion.pt")
     sys.argv = [sys.argv[0], sys.argv[1], sys.argv[2],
-                "runs/bc/bc_big4_081_e4.pt", "8", "30000", "0.5"]
+                ckpt, "8", "30000", "0.5"]
     from diagnostics.rl_ffa_eval import main as run
     run()
 

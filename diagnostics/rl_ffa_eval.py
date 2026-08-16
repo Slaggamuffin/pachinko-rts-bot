@@ -171,7 +171,8 @@ def play_one(bot, seed, num_players=8, max_ticks=30000, stars_mode="visible"):
 def main():
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 16
     start = int(sys.argv[2]) if len(sys.argv) > 2 else 200000
-    ckpt = sys.argv[3] if len(sys.argv) > 3 else "runs/bc/bc_big4_081_e4.pt"
+    # runs/ is gitignored — default to the checkpoint that ships with the repo
+    ckpt = sys.argv[3] if len(sys.argv) > 3 else "checkpoints/champion.pt"
     num_players = int(sys.argv[4]) if len(sys.argv) > 4 else 8
     max_ticks = int(sys.argv[5]) if len(sys.argv) > 5 else 30000
     temp = float(sys.argv[6]) if len(sys.argv) > 6 else 0.5

@@ -17,7 +17,7 @@ has always been "RL for the RTS, scripted betting". on_tick refreshes the few
 leaderboard/army fields SimpleAI's mid-game betting reads.
 
     PACHINKO_BOT_TOKEN=... PACHINKO_ORCHESTRATOR=... \
-    PACHINKO_RL_CKPT=runs/bc/bc_big4_081_e4.pt \
+    PACHINKO_RL_CKPT=checkpoints/champion.pt \
     venv/Scripts/python agents/rl_online.py
 """
 from __future__ import annotations
@@ -347,7 +347,9 @@ def main() -> None:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     token = os.environ.get("PACHINKO_BOT_TOKEN")
     orch = os.environ.get("PACHINKO_ORCHESTRATOR")
-    ckpt = os.environ.get("PACHINKO_RL_CKPT", "runs/bc/bc_big4_081_e4.pt")
+    # default to the checkpoint that SHIPS with the repo: runs/ is gitignored,
+    # so any other default is a file-not-found for anyone who just cloned this.
+    ckpt = os.environ.get("PACHINKO_RL_CKPT", "checkpoints/champion.pt")
     temp = float(os.environ.get("PACHINKO_RL_TEMP", "0.5"))
     if not token or not orch:
         sys.exit("set PACHINKO_BOT_TOKEN and PACHINKO_ORCHESTRATOR env vars first")
