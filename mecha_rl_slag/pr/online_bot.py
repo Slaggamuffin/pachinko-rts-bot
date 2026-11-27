@@ -67,11 +67,13 @@ class RLBot(Bot):
         if n is None:
             n = len(data.get("players") or []) or 8
         self.num_players = int(n)
-        # time cap: use a server-provided limit if the payload carries one (it doesn't, as of
-        # 0.9.0). Live all-AI lobbies were observed running to the 60-min cap (2026-10-08), not
-        # the documented 15 min, so assume 60.
+        # time cap: the server sends it as rules.time_limit_ticks (0.9.9+; 21600 = 15 min in
+        # bot lobbies). Older payloads had no limit; then fall back to the seconds keys, then
+        # to the 60-min cap observed live on 2026-10-08.
+        rules = data.get("rules") or {}
+        ticks = rules.get("time_limit_ticks") or rules.get("max_ticks")
         lim = data.get("time_limit_secs") or data.get("max_duration_secs")
-        self.cap_ticks = int(lim) * 24 if lim else 86400
+        self.cap_ticks = int(ticks) if ticks else (int(lim) * 24 if lim else 86400)
         log.info("GameStart keys: %s", sorted(k for k in data.keys() if k != "map_info"))
         self.view = None
         self.ctrl = None
