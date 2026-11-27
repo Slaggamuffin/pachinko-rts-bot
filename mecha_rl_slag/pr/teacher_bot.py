@@ -1,15 +1,17 @@
 ﻿"""
-mecha_slag_dev.py -- ITERATION COPY of mecha_slag (the /loop working version).
+teacher_bot.py -- the BC teacher: a local copy of mecha_slag.py from
+github.com/Slaggamuffin/pachinko-rts-bot (agents/mecha_slag.py), with three
+small changes so every command it issues is expressible in pr's action space:
 
-VERSION = dev (tracking mecha_slag v1 baseline)
-
-This file is the versioned experimental copy: changes are made here, evaluated
-with diagnostics/ffa_eval.py (8p FFA vs 7 builtins, approximating the online
-field), and only promoted into mecha_slag.py when they beat the incumbent on
->=32 fixed-seed games. Version history: iteration memory + git log.
+  1. AI_TICK_INTERVAL = 6: think once per policy decision (online state frames
+     arrive every ~6 ticks anyway).
+  2. Scout waypoints are snapped to patch-token centres.
+  3. The mirrored "enemy is probably over there" fallback target is snapped to a
+     patch-token centre.
+  4. Log prints are silenced.
 
 Original docstring follows.
----------------------------------------------------------------------------
+
 mecha_slag.py -- live-server wrapper around the baseline SimpleAI strategy.
 
 This is a verbatim copy of the engine's baseline AI
@@ -52,6 +54,8 @@ import math
 import os
 import sys
 
+from pr.features import snap_to_patch
+
 from pachinko_sdk import (
     Bot,
     run_online,
@@ -84,7 +88,7 @@ EXPAND_THRESHOLD   = 400
 EXPAND_MIN_TICK    = 120
 EARLY_CAV_TICKS    = 144
 
-AI_TICK_INTERVAL   = 4  # Match Rust pacing (simple_ai.rs:87).
+AI_TICK_INTERVAL   = 6  # pr: one think per policy decision (was 4).
 TARGET_EPSILON     = 25.0  # suppress re-issuing AttackMove/Move within this distance
 
 MAIN_SQUAD_SIZE    = 15
@@ -151,7 +155,14 @@ GARRISON_PER_THREAT = 0.6
 BASE_RECALL_THRESH  = 6
 
 GARRISON_PER_NODE = 2
-CONTEST_PER_NODE  = 4
+CONTEST_PER_NODE  = 3    # enemy-held node: a group of 2-3 to overpower its defender
+# Never trickle a lone unit into an enemy-held node â€” send at least this many
+# together, or wait until we can, so they actually take it instead of dying.
+MIN_ENEMY_CAPTURE = 2
+# A node sitting inside/next to a visible enemy building is a meat grinder: don't
+# garrison OR scout it â€” feeding units just streams them to their death. Only a
+# full army assault (attack phase) should ever go there.
+ENEMY_BASE_DANGER_RADIUS = 400.0
 GARRISON_RADIUS   = 100.0
 # Max units 4b will glue to a single node. One holds it; surplus stays free to
 # capture other nodes. Keep == GARRISON_PER_NODE so a node's lock matches its
@@ -162,8 +173,8 @@ NODE_LOCK_CAP     = 2
 NODE_ARMY_FRAC    = 0.40
 MAX_NODE_GARRISON = 18
 MAX_NODE_SCOUTS   = 6
-# FFA early-game node discipline (dev iteration 1): with a small army, only
-# contest nodes near base â€” distant nodes mean marching 1-2 units through
+# FFA early-game node discipline (v2, promoted 2026-07-05): with a small army,
+# only contest nodes near base â€” distant nodes mean marching 1-2 units through
 # 7 opponents' territory, which feeds kills and starves our economy (probed:
 # lost seats capture 0 nodes and never produce; won seats hold 3 by t1000).
 # Once the army is real, the radius opens up.
@@ -173,27 +184,27 @@ NODE_DIST_PENALTY   = 1.0 / 60.0  # priority penalty per world-unit of distance
 # Opening protocol: until the FIRST node is owned, the whole (tiny) army moves
 # as one ball to the single best nearby node. The 200 starting resources buy
 # ~3 triangles; if they split across nodes or trade with a scout before a
-# capture completes, income never starts and the game is lost by tick ~900
-# (probed on seed 200014). Focus-capturing one node is the whole opening.
+# capture completes, income never starts and the game is lost by tick ~900.
 OPENING_MAX_UNITS   = 8       # opening mode applies while army <= this...
 OPENING_NODE_RADIUS = 1100.0  # ...considering nodes within this of base
 OPENING_ENEMY_AVOID = 3       # skip a node if this many enemies sit near it
 
-# Command-rate budget (iter4). The online server sustains 10 commands/s with
-# burst 20 and SILENTLY DROPS the excess (observed 30-60/s spikes late-game in
-# online session 1 â€” the server was arbitrarily choosing which orders ran).
-# Enforce the same token bucket client-side and spend it by priority:
-# toggles/upgrades first (rare, high-value), then group commands (one command
-# moves N units), then singles (kites/scout). Enabled everywhere so offline
-# eval measures the same constrained bot we deploy.
+# Command-rate budget (v4, ONLINE-ONLY â€” main() enables it). The server
+# sustains 10 commands/s with burst 20 and SILENTLY DROPS the excess (observed
+# 30-60/s spikes late-game in online session 1). Mirroring the bucket client-
+# side lets US pick which commands survive, by priority: toggles/upgrades
+# (rare, high-value), then group commands (one command moves N units), then
+# singles. Offline it stays off: eval showed it costs ~5 rank-reward where no
+# server limit exists (23/64 +16.1 vs 25/64 +21.4 over the fixed seed set).
 CMD_BUCKET_CAPACITY = 20.0    # server burst allowance
 CMD_REFILL_PER_TICK = 10.0 / 24.0  # 10/s at 24 ticks/s
 
-# iter7: production-toggle hysteresis. Resources oscillating around
-# EXPAND_THRESHOLD flip the active-building set every AI cycle, emitting
-# ToggleSpawn x2-3 at ~10/s for minutes (observed online, session 2) â€”
-# wasting command budget AND running the flapped buildings at ~50% duty
-# cycle. A building's toggle may only change once per cooldown window.
+# v6: production-toggle hysteresis (ONLINE-ONLY, like the bucket). Resources
+# oscillating around EXPAND_THRESHOLD flip the active-building set every AI
+# cycle, emitting ToggleSpawn x2-3 at ~10/s for minutes (observed online,
+# session 2) â€” wasting command budget AND running flapped buildings at ~50%
+# duty cycle. A building's toggle may change at most once per cooldown.
+# Offline eval was a wash (25/64 +20.5 vs 26/64 +21.4) so offline stays v5.
 TOGGLE_COOLDOWN_TICKS = 96    # 4 s at 24 tps
 
 SCOUT_MIN_TICK   = 48
@@ -282,7 +293,7 @@ def _derive_specs():
         b2u = {n: b.produces for n, b in gs.buildings.items() if b.produces}
         return base_costs, max_levels, valid, military, b2u
     except Exception as exc:  # pragma: no cover
-        print(f"[simple_ai] load_specs() failed ({exc}); using baked-in specs", flush=True)
+        if False: print(f"[simple_ai] load_specs() failed ({exc}); using baked-in specs", flush=True)
         return (_FALLBACK_UPGRADE_BASE_COSTS, _FALLBACK_UPGRADE_MAX_LEVEL,
                 _FALLBACK_VALID_UPGRADES, _FALLBACK_MILITARY_KINDS,
                 _FALLBACK_BUILDING_TO_UNIT)
@@ -388,6 +399,10 @@ def _recruit_prefer_type(units_list, assigned, tx, ty, count, preferred):
     return out
 
 def _scout_waypoints(cx, cy):
+    return [snap_to_patch(x, y) for x, y in _scout_waypoints_raw(cx, cy)]
+
+
+def _scout_waypoints_raw(cx, cy):
     rx = WORLD_W * SCOUT_ORBIT_FRAC
     ry = WORLD_H * SCOUT_ORBIT_FRAC
     return [
@@ -444,7 +459,7 @@ class SimpleAI(Bot):
         # Big blind for the betting meta-game; refreshed from the mulligan obs.
         self._big_blind: int = 100
 
-        # building_id -> tick of last ToggleSpawn we sent (iter7 hysteresis).
+        # building_id -> tick of last ToggleSpawn we sent (v6 hysteresis).
         self._last_toggle: dict[int, int] = {}
 
         # Economy snapshot for the upgrade policy, refreshed each tick.
@@ -457,11 +472,7 @@ class SimpleAI(Bot):
         # how the game is actually going, not just on the starting item draft.
         self._in_game: bool = False   # True once the RTS has started (on_tick fired)
 
-        # Command-rate token bucket (iter4): mirrors the server's 10/s burst-20
-        # limit so WE choose which commands survive, not the server's dropper.
-        # ONLINE-ONLY (main() flips it): offline eval showed the bucket costs
-        # ~5 rank-reward vs unlimited (23/64 +16.1 vs 25/64 +21.4), so it stays
-        # off where there is no server limit to mirror.
+        # Command-rate token bucket (v4, online-only â€” see constants above).
         self.rate_limit: bool = False
         self._cmd_tokens: float = CMD_BUCKET_CAPACITY
         self._cmd_last_tick: int = 0
@@ -494,14 +505,10 @@ class SimpleAI(Bot):
         # Omit map_info from the log line — under run_local it carries the full
         # terrain grid (~20k chars/game) and drowns eval output.
         _brief = {k: v for k, v in data.items() if k != "map_info"}
-        print(f"[simple_ai] game start: {_brief}", flush=True)
+        if False: print(f"[simple_ai] game start: {_brief}", flush=True)
 
     def _emit_toggle(self, actions, building, want_on: bool) -> None:
-        """ToggleSpawn with hysteresis: a building's toggle may change at most
-        once per TOGGLE_COOLDOWN_TICKS, killing the res-boundary flip-flop
-        that wasted the online command budget (iter7). ONLINE-ONLY like the
-        bucket â€” offline eval was a wash (25/64 +20.5 vs 26/64 +21.4), so
-        offline keeps the v5-exact behavior."""
+        """ToggleSpawn with hysteresis (v6, online-only â€” see constants)."""
         if building.spawn_toggle == want_on:
             return
         if self.rate_limit:
@@ -511,10 +518,7 @@ class SimpleAI(Bot):
         actions.append(ToggleSpawn(building.id, want_on))
         self._last_toggle[building.id] = self._tick
 
-    # â”€â”€ command-rate budget (iter4) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    # class order: toggles/upgrades are rare and high-value; a group command
-    # moves N units for one token; singles (kites, scout) go last. Within
-    # groups, bigger groups first.
+    # â”€â”€ command-rate budget (v4, online-only) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     _CMD_PRIORITY = {"ToggleSpawn": 0, "Upgrade": 1, "AttackMoveGroup": 2,
                      "MoveGroup": 2, "AttackGroup": 2, "AttackMove": 3,
                      "Move": 3, "Attack": 3, "Halt": 3}
@@ -586,8 +590,8 @@ class SimpleAI(Bot):
             eb = max(enemy_buildings, key=lambda b: _dist_sq(self.base_x, self.base_y, b.x, b.y))
             self._enemy_tx, self._enemy_ty = eb.x, eb.y
         else:
-            self._enemy_tx = WORLD_W - self.base_x
-            self._enemy_ty = WORLD_H - self.base_y
+            self._enemy_tx, self._enemy_ty = snap_to_patch(WORLD_W - self.base_x,
+                                                           WORLD_H - self.base_y)
 
         self._main_wave_ids &= unit_ids
         self._harass_ids    &= unit_ids
@@ -646,15 +650,18 @@ class SimpleAI(Bot):
         else:
             active = {"triables"}                              # early / low-econ: triangle rush
 
-        # iter8: mining kickstart. In marginal games income (~1/tick from 1-2
+        # v7: mining kickstart. In marginal games income (~1/tick from 1-2
         # nodes) never pools the 160 res for mining level 1 because the spawn
         # drain (3/tick/building) eats it â€” so the +25%/level compounding
         # never starts. Once we hold a node and have a few units, pause
         # spawning until the first mining upgrade is affordable (~100-160
         # ticks), then resume. Only for level 0; later levels ride EXPAND res.
-        # iter9: extend the kickstart through mining level 2 (a second pause
-        # banks the 260-res lump), but only while the army is still small â€”
-        # past that, EXPAND-level income buys upgrades without pausing.
+        # 64-game eval: 28/64 +26.8 vs v5 26/64 +21.4, biggest gain in the
+        # weakest seed block (4->6 wins) â€” exactly the diagnosed population.
+        # v8: kickstart extends through mining level 2 (a second pause banks
+        # the 260-res lump), gated to army<25 â€” past that, EXPAND-level income
+        # buys upgrades without pausing. 64-game eval: 31/64 +36.2 vs v7
+        # 28/64 +26.8, better in all four seed blocks.
         if active and self._eco_nodes >= ECON_UPGRADE_MIN_NODES \
                 and unit_count >= ECON_UPGRADE_MIN_UNITS \
                 and unit_count < NODE_EARLY_MAX_ARMY:
@@ -692,7 +699,7 @@ class SimpleAI(Bot):
             assigned[idx_by_id[self._scout_id]] = True
 
         # ----------------------------------------------------------------
-        # 3b. OPENING (FFA dev): no owned node + tiny army â†’ the whole army
+        # 3b. OPENING (FFA v2): no owned node + tiny army â†’ the whole army
         # moves as ONE ball to the single best nearby node until the first
         # capture lands. Splitting the 2-3 opening triangles across nodes,
         # or letting them trade with a scout, means income never starts and
@@ -867,7 +874,7 @@ class SimpleAI(Bot):
         # to defend node B. Triangle-preferred recruit because they're fast
         # capturers.
         # ----------------------------------------------------------------
-        # iter5: winner builtins hold 10-20 nodes late; MAX_NODE_GARRISON=18
+        # v5: winner builtins hold 10-20 nodes late; MAX_NODE_GARRISON=18
         # capped us at ~9 nodes no matter how big the army got. With a large
         # army, spend more of it on economy â€” each staffed node is income
         # (nodes are presence-mines, see probe_node_income.py).
@@ -891,20 +898,34 @@ class SimpleAI(Bot):
                 if _dist_sq(u.x, u.y, node.x, node.y) <= garrison_radius_sq
             ))
 
+        # Nodes sitting inside/next to a visible enemy base â€” flag them so we
+        # never trickle garrison/scout units into the grinder (see the user's
+        # "streaming units to their death" observation).
+        enemy_bldgs = state.enemy_buildings
+        danger_sq = ENEMY_BASE_DANGER_RADIUS ** 2
+        near_enemy_base = [
+            bool(enemy_bldgs) and any(
+                _dist_sq(node.x, node.y, b.x, b.y) <= danger_sq for b in enemy_bldgs)
+            for _, node in ranked_nodes
+        ]
+
         # Per-node target capacity. 0.5.0 exposes node.contested, so reinforce
         # any node currently being fought over (even one we already own) to the
-        # heavier contest garrison instead of the steady-state two.
+        # heavier contest garrison instead of the steady-state two. A node in an
+        # enemy base gets target 0 â€” the main army takes it, not a drip of guards.
         node_targets: list[int] = []
-        for _, node in ranked_nodes:
+        for di, (_, node) in enumerate(ranked_nodes):
             contested = getattr(node, "contested", False)
-            if node.control in ("own", "neutral") and not contested:
+            if near_enemy_base[di]:
+                node_targets.append(0)
+            elif node.control in ("own", "neutral") and not contested:
                 node_targets.append(GARRISON_PER_NODE)
             else:
                 node_targets.append(CONTEST_PER_NODE)
 
         # Priority queue: filter to nodes with deficit > 0, score by
         # ownership + richness + deficit, sort descending.
-        # FFA change: distance from base penalizes the score, and while the
+        # FFA v2: distance from base penalizes the score, and while the
         # army is small we refuse to dispatch beyond NODE_EARLY_RADIUS at all.
         early_lockdown = unit_count < NODE_EARLY_MAX_ARMY
         priority: list[tuple[int, float]] = []  # (rank_index, score)
@@ -958,6 +979,11 @@ class SimpleAI(Bot):
             )
             if not recruited:
                 continue
+            # Enemy-held node: only commit if we can send a group that overpowers
+            # the local defender â€” don't feed it one unit at a time. Wait for more.
+            if (node.control not in ("own", "neutral")
+                    and len(recruited) < MIN_ENEMY_CAPTURE):
+                continue
             for ui in recruited:
                 assigned[ui] = True
                 node_counts[di] += 1
@@ -974,7 +1000,10 @@ class SimpleAI(Bot):
         for di, (_, node) in enumerate(ranked_nodes):
             if scouts_sent >= MAX_NODE_SCOUTS:
                 break
-            if node.control == "own":
+            # Only a lone scout for SAFE NEUTRAL nodes. Never solo-charge an
+            # enemy-held node or one in an enemy base â€” that's the death-stream.
+            # Enemy nodes are taken by grouped garrison recruits (section 7).
+            if node.control != "neutral" or near_enemy_base[di]:
                 continue
             # FFA: no lone scouts to distant nodes while the army is small â€”
             # singles crossing the map in 8p just feed the neighbors.
@@ -1210,7 +1239,7 @@ class SimpleAI(Bot):
         return True
 
     def on_game_over(self, data: dict) -> None:
-        print(f"[simple_ai] game over: {data}", flush=True)
+        if False: print(f"[simple_ai] game over: {data}", flush=True)
 
     # â”€â”€ betting / draft meta-game (SDK 0.5.0) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # The base Bot defaults are passive (always call, never reroll). These
@@ -1280,14 +1309,15 @@ class SimpleAI(Bot):
             return BetDecision.raise_(max(1, amt))
 
         if not self._in_game:
-            # ---- PRE-GAME (iter10): NEVER FOLD. ----
-            # Folding pre-game forfeits the whole RTS game, but our bot wins
-            # ~80% vs the builtin field, so any fresh game is hugely +EV to
-            # play regardless of spawn. Measured (diagnostics/fold_value.py,
-            # 128 games): never-fold = +642.5 chips/game vs the old weak-spawn
-            # fold's +580.0, and 88.3% firsts vs 78.9% (the fold was throwing
-            # away winnable games — 9 8th-place forfeits became 2). Position
-            # strength no longer gates folding; we just size the pot.
+            # ---- PRE-GAME (v10): NEVER FOLD, always build the pot. ----
+            # Folding forfeits the whole RTS game; our bot wins ~80-92% vs the
+            # builtin field, so every fresh game is hugely +EV regardless of
+            # spawn. Measured in the SDK full sim (diagnostics/bet_ab.py, 128
+            # games, same-process): never-fold + always-raise = +702.9
+            # chips/game / 92.2% first vs the old weak-spawn fold's +580.0 /
+            # 78.9% — folding was throwing away winnable games (9 8th-place
+            # forfeits went to 0). Raising (not just calling) is +EV because
+            # we're a heavy favourite, so pressure the pot every good position.
             return raise_pot(1.0)
 
         # ---- MID-GAME: bet on the live leaderboard (state.scores) ----
@@ -1302,13 +1332,10 @@ class SimpleAI(Bot):
         if to_call <= 0:
             return BetDecision.call()           # nothing to call â†’ check, stay in free
 
-        # Facing a bet while behind on score: CALL, never fold (iter10).
-        # Folding mid-game forfeits the game, and our RTS bot wins ~80% even
-        # from a scoreboard deficit (score lags the eventual military result),
-        # so calling to stay in is +EV vs conceding. This is where the money
-        # is: diagnostics/fold_value.py measured converting mid-game folds to
-        # calls at +62.5 chips/game (+642.5 vs +580.0), turning forfeited
-        # 8th-places into wins. We still don't RAISE when behind (no extra
+        # Facing a bet while behind on score: CALL, never fold (v10). Folding
+        # mid-game forfeits the game, and our RTS bot wins even from a
+        # scoreboard deficit (score lags the eventual military result), so
+        # staying in is +EV vs conceding. We don't RAISE when behind (no extra
         # chips into a pot we're not favoured in) — just call to stay alive.
         return BetDecision.call()
 
@@ -1332,7 +1359,7 @@ class SimpleAI(Bot):
         return MulliganDecision.reroll(weak[:n])
 
     def on_match_settled(self, settlement) -> None:
-        print(f"[simple_ai] match settled: won={getattr(settlement, 'won', None)} "
+        if False: print(f"[simple_ai] match settled: won={getattr(settlement, 'won', None)} "
               f"net={getattr(settlement, 'net', None)} pot={getattr(settlement, 'pot', None)}",
               flush=True)
 

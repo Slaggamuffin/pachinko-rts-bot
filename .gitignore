@@ -32,3 +32,8 @@ data/
 # Runtime error logs (live-run cruft, may expose match-ws URLs)
 *.err
 *.log.err
+
+# mecha_rl_slag runtime files: the bot token and per-match results
+mecha_rl_slag/bot_token.txt
+mecha_rl_slag/results.jsonl
+mecha_rl_slag/.venv/

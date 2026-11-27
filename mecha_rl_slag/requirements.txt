@@ -1,0 +1,3 @@
+pachinko-pybind>=0.9.9
+torch
+numpy
