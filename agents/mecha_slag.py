@@ -454,7 +454,10 @@ class SimpleAI(Bot):
         self._in_game: bool = False   # True once the RTS has started (on_tick fired)
 
         # Command-rate token bucket (v4, online-only â€” see constants above).
-        self.rate_limit: bool = False
+        # v11: ON by default. run_local now enforces the server's 10/s limit too
+        # (command_rate_limit=True), so "offline has no limit" no longer holds:
+        # without our bucket the engine drops commands blindly, not by priority.
+        self.rate_limit: bool = True
         self._cmd_tokens: float = CMD_BUCKET_CAPACITY
         self._cmd_last_tick: int = 0
         self._rts_units: int = 0      # our current army size
@@ -529,6 +532,14 @@ class SimpleAI(Bot):
         self._cmd_last_tick = state.tick
         self._cmd_tokens = min(CMD_BUCKET_CAPACITY,
                                self._cmd_tokens + dt * CMD_REFILL_PER_TICK)
+        # v11: the server reports its own bucket (pachinko-pybind >= 0.9.x:
+        # state.command_tokens, None when not reported). Trust the lower of it
+        # and our mirror: the server's number is authoritative but can be a
+        # frame stale (it does not yet count what we sent since), our mirror
+        # drifts with frame skips and latency.
+        server = getattr(state, "command_tokens", None)
+        if server is not None:
+            self._cmd_tokens = min(self._cmd_tokens, float(server))
         budget = int(self._cmd_tokens)
         if len(actions) <= budget:
             self._cmd_tokens -= len(actions)
